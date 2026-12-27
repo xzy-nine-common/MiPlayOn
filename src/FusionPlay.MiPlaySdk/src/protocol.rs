@@ -80,6 +80,7 @@ const FIRST_ENCRYPTED_NOTIFICATION_SEQUENCE: u32 = 8;
 // the 16-bit command id. Keeping the namespace separate is important: for
 // example 0x0416 is not the ordinary low-byte command 0x16.
 const ALONE_MEDIA_PLAYER_NAMESPACE: u8 = 0x04;
+const SAFETY_WRAPPER_NAMESPACE: u8 = 0x14;
 const ALONE_MEDIA_PLAYER_SET_STATE: u8 = 0x14;
 const ALONE_MEDIA_PLAYER_SET_STATE_ACK: u8 = 0x15;
 const ALONE_MEDIA_PLAYER_GET_STATE: u8 = 0x16;
@@ -1232,7 +1233,7 @@ fn run_session(
                     vec![5, b's', b't', b'a', b't', b'e', 3, 0],
                 ))?;
             }
-            SAFETY_INFO if !frame.encrypted => {
+            SAFETY_INFO if !frame.encrypted && frame.outer_type == SAFETY_WRAPPER_NAMESPACE => {
                 let response = concat!(
                     "{\n\t\"aesIvType\": \"2\",\n\t\"aesKeyType\": \"1\",\n",
                     "\t\"authAlgorithmType\": \"4\",\n\t\"authKeyType\": \"1\",\n",
@@ -1267,7 +1268,7 @@ fn run_session(
                     "own_auth_message": own_auth_message,
                 }));
             }
-            SAFETY_AUTH => {
+            SAFETY_AUTH if frame.outer_type == SAFETY_WRAPPER_NAMESPACE => {
                 let value = parse_json_payload(&frame.body).unwrap_or(Value::Null);
                 let peer_auth = value
                     .get("authMsg")
@@ -1303,7 +1304,7 @@ fn run_session(
                 // the peer challenge. This ordering is observable in cap4.
                 pending_peer_auth_ack = Some((frame.sequence, response.into_bytes()));
             }
-            SAFETY_AUTH_ACK => {
+            SAFETY_AUTH_ACK if frame.outer_type == SAFETY_WRAPPER_NAMESPACE => {
                 if let Some(received) = parse_json_payload(&frame.body).and_then(|value| {
                     value
                         .get("authMsgAck")
@@ -1466,7 +1467,7 @@ fn run_session(
                     "context": parse_json_payload(&frame.body),
                 }));
             }
-            OPEN if frame.encrypted => {
+            OPEN => {
                 let url = String::from_utf8_lossy(&frame.body)
                     .trim_matches(char::from(0))
                     .to_owned();
