@@ -924,6 +924,8 @@ fn run_rtsp_receiver(
     current_media_generation: Arc<AtomicU64>,
     events: EventEmitter,
 ) -> Result<()> {
+    let rtsp_auth_keys = keys.clone();
+    let media_keys = Arc::new(Mutex::new(keys));
     let remote = SocketAddr::from((host, port));
     let mut control = TcpStream::connect_timeout(&remote, StdDuration::from_secs(5))
         .with_context(|| format!("connect RTSP source {host}:{port}"))?;
@@ -1064,7 +1066,7 @@ fn run_rtsp_receiver(
         }
         match method.as_str() {
             "OPTIONS" => {
-                let response = if let Some(keys) = keys.as_ref() {
+                    let response = if let Some(keys) = rtsp_auth_keys.as_ref() {
                     let ack = message
                         .header("authmsg")
                         .map(|challenge| hmac_sha256_hex(&keys.auth_key, challenge.as_bytes()))
@@ -1089,7 +1091,7 @@ fn run_rtsp_receiver(
                 control.write_all(response.as_bytes())?;
                 if !sent_options {
                     sent_options = true;
-                    let auth_header = keys
+                    let auth_header = rtsp_auth_keys
                         .as_ref()
                         .map(|_| format!("authMsg:{local_challenge}\r\n"))
                         .unwrap_or_default();
@@ -1126,7 +1128,7 @@ fn run_rtsp_receiver(
                         spawn_media_reader(
                             rtp_rx,
                             Arc::clone(&media_session_active),
-                            keys.clone(),
+                            Arc::clone(&media_keys),
                             output_device.clone(),
                             playback_gate.paused_flag(),
                             Arc::clone(&volume_percent),
@@ -1139,7 +1141,9 @@ fn run_rtsp_receiver(
                         data_ports = Some((image_port, multi_port));
                     }
                     let body = concat!(
-                        "wfd_audio_codecs_v2: 15 3 3\r\n",
+                        // 播放实现仅支持 AAC-LC；不声明未实现的 LPCM 与 AAC-ELD，
+                        // 避免发送端按低延迟优先选中 LPCM 后无声。
+                        "wfd_audio_codecs_v2: 0 3 0\r\n",
                         "wfd_video_formats: none\r\n",
                         "wfd_video_enctype: none\r\n",
                         "wfd_video_gamuttype: none\r\n",
@@ -1159,6 +1163,22 @@ fn run_rtsp_receiver(
             }
             "SET_PARAMETER" => {
                 let body = message.body_text();
+                if let (Some(key), Some(iv)) = (
+                    parameter_value(body, "wfd_encry_key").and_then(parse_m4_encryption_bytes),
+                    parameter_value(body, "wfd_encry_iv").and_then(parse_m4_encryption_bytes),
+                ) {
+                    if let Ok(mut slot) = media_keys.lock() {
+                        *slot = Some(StreamKeys {
+                            auth_key: [0u8; 16],
+                            stream_key: key,
+                            stream_iv: iv,
+                        });
+                    }
+                    events(json!({
+                        "event": "media_encryption_ready",
+                        "protocol": "xiaomi_miplay",
+                    }));
+                }
                 if let Some(offset) = parameter_value(body, "wfd_timeoffset")
                     .and_then(|value| value.parse::<i64>().ok())
                 {
@@ -1330,7 +1350,7 @@ fn spawn_rtp_socket_forwarder(
 fn spawn_media_reader(
     rx: mpsc::Receiver<Result<Vec<u8>, String>>,
     media_session_active: Arc<AtomicBool>,
-    keys: Option<StreamKeys>,
+    keys: Arc<Mutex<Option<StreamKeys>>>,
     output_device: Option<String>,
     paused: Arc<AtomicBool>,
     volume_percent: Arc<AtomicU32>,
@@ -1343,7 +1363,10 @@ fn spawn_media_reader(
     let _ = thread::Builder::new()
         .name("miplay-audio".to_owned())
         .spawn(move || {
-            let key_fingerprint = keys.as_ref().map(StreamKeys::fingerprint);
+            let key_fingerprint = keys
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(StreamKeys::fingerprint));
             if let Err(error) = run_media_reader(
                 rx,
                 media_session_active,
@@ -1377,7 +1400,7 @@ fn spawn_media_reader(
 fn run_media_reader(
     rx: mpsc::Receiver<Result<Vec<u8>, String>>,
     media_session_active: Arc<AtomicBool>,
-    keys: Option<StreamKeys>,
+    keys: Arc<Mutex<Option<StreamKeys>>>,
     output_device: Option<String>,
     paused: Arc<AtomicBool>,
     volume_percent: Arc<AtomicU32>,
@@ -1395,8 +1418,7 @@ fn run_media_reader(
         Arc::clone(&latency_telemetry),
         Arc::clone(&events),
     )?;
-    let encrypted_media_expected = keys.is_some();
-    let mut demuxer = TsDemuxer::new(keys);
+    let mut demuxer = TsDemuxer::new_shared(Arc::clone(&keys));
     let mut first_packet = true;
     loop {
         if !media_session_active.load(Ordering::Acquire)
@@ -1423,6 +1445,10 @@ fn run_media_reader(
                 let aac = &audio_pes.payload;
                 if first_packet {
                     first_packet = false;
+                    let encrypted_media_expected = keys
+                        .lock()
+                        .map(|slot| slot.is_some())
+                        .unwrap_or(false);
                     let source_sample_rate = adts_sample_rate(aac).unwrap_or(0);
                     let bitrate = adts_bitrate(aac).unwrap_or(0);
                     events(json!({
@@ -1516,11 +1542,15 @@ struct AudioPes {
 struct TsDemuxer {
     pes: Vec<u8>,
     pes_rtp_pts_micros: Option<i64>,
-    keys: Option<StreamKeys>,
+    keys: Arc<Mutex<Option<StreamKeys>>>,
 }
 
 impl TsDemuxer {
     fn new(keys: Option<StreamKeys>) -> Self {
+        Self::new_shared(Arc::new(Mutex::new(keys)))
+    }
+
+    fn new_shared(keys: Arc<Mutex<Option<StreamKeys>>>) -> Self {
         Self {
             pes: Vec::new(),
             pes_rtp_pts_micros: None,
@@ -1602,7 +1632,13 @@ impl TsDemuxer {
                 pts_micros,
             }));
         }
-        let Some(keys) = self.keys.as_mut() else {
+        let Ok(mut keys_guard) = self.keys.lock() else {
+            return Ok(Some(AudioPes {
+                payload: elementary,
+                pts_micros,
+            }));
+        };
+        let Some(keys) = keys_guard.as_mut() else {
             return Ok(Some(AudioPes {
                 payload: elementary,
                 pts_micros,
@@ -2132,9 +2168,30 @@ impl AacPlayer {
         if let Some(pts) = pes_pts_micros {
             self.next_media_pts_micros = Some(pts as f64);
         }
+        if !is_adts(adts) {
+            (self.events)(json!({
+                "event": "audio_pes_without_adts",
+                "protocol": "xiaomi_miplay",
+                "pes_payload_bytes": adts.len(),
+                "pes_payload_head_hex": hex::encode(&adts[..adts.len().min(64)]),
+                "buffered_adts_bytes": self.adts_framer.buffered_len(),
+            }));
+        }
         let frames = self.adts_framer.push(adts);
         let frames_in_pes = frames.len() as u32;
         for frame in frames {
+            if let Err(error) = validate_miplay_sample_rate(&frame) {
+                (self.events)(json!({
+                    "event": "audio_frame_rejected",
+                    "protocol": "xiaomi_miplay",
+                    "error": error.to_string(),
+                    "pes_payload_bytes": adts.len(),
+                    "pes_payload_head_hex": hex::encode(&adts[..adts.len().min(64)]),
+                    "frame_len": frame.len(),
+                    "frame_head_hex": hex::encode(&frame[..frame.len().min(32)]),
+                    "buffered_adts_bytes": self.adts_framer.buffered_len(),
+                }));
+            }
             let frame_pts = self.next_media_pts_micros;
             self.decode_adts_frame(&frame, frame_pts)?;
             if let Some(pts) = self.next_media_pts_micros.as_mut() {
@@ -3115,6 +3172,30 @@ fn send_video_latency_request(
         .context("write MiPlay VIDEO_LATENCY feedback")
 }
 
+const MIPLAY_M4_ENCRYPTION_XOR_MASK: [u8; 16] = [
+    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+];
+
+fn parse_m4_encryption_bytes(value: &str) -> Option<[u8; 16]> {
+    let mut masked = [0u8; 16];
+    let mut count = 0usize;
+    for token in value.split_whitespace() {
+        if count >= masked.len() {
+            return None;
+        }
+        masked[count] = u8::from_str_radix(token, 16).ok()?;
+        count += 1;
+    }
+    if count != masked.len() {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (index, byte) in masked.iter().enumerate() {
+        out[index] = byte ^ MIPLAY_M4_ENCRYPTION_XOR_MASK[index];
+    }
+    Some(out)
+}
+
 fn parameter_value<'a>(body: &'a str, name: &str) -> Option<&'a str> {
     body.lines().find_map(|line| {
         let (candidate, value) = line.split_once(':')?;
@@ -3141,11 +3222,13 @@ fn random_hex_32() -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        AdtsFramer, ClockFitPoint, MAX_RTSP_MESSAGE_BYTES, MIPLAY_RTP_CLOCK_HZ,
+        AdtsFramer, ClockFitPoint, MAX_RTSP_MESSAGE_BYTES, MIPLAY_M4_ENCRYPTION_XOR_MASK,
+        MIPLAY_RTP_CLOCK_HZ,
         MIPLAY_SAMPLE_RATE_HZ, MIPLAY_SOURCE_CHANNELS, MiPlayLatencyTelemetry, PcmQueue,
         StreamKeys, TsDemuxer, adts_bitrate, adts_sample_rate, decode_timer_sample,
         extend_wrapping_counter, fit_clock_line, is_adts, normalized_output_latency_millis,
-        parse_rtp_packet, parse_timer_server, pes_private_data_iv, pes_pts_micros,
+        parse_m4_encryption_bytes, parse_rtp_packet, parse_timer_server, pes_private_data_iv,
+        pes_pts_micros,
         presentation_schedule_error_micros, rtp_payload, should_hard_drop_late_frames,
         smooth_clock_model, synchronized_buffer_frames, trimmed_clock_offset,
         try_parse_rtsp_event, try_parse_rtsp_message, usable_presentation_schedule_error_micros,
@@ -3153,6 +3236,7 @@ mod tests {
     };
     use aes::Aes128;
     use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::NoPadding};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration as StdDuration, Instant};
 
     #[test]
@@ -3579,16 +3663,37 @@ mod tests {
         pes.extend_from_slice(&private_iv);
         pes.extend_from_slice(&elementary);
 
-        let mut demuxer = TsDemuxer::new(Some(StreamKeys {
+        let media_keys = Arc::new(Mutex::new(None));
+        let mut demuxer = TsDemuxer::new_shared(Arc::clone(&media_keys));
+        *media_keys.lock().unwrap() = Some(StreamKeys {
             auth_key: *b"auth-key-16bytes",
             stream_key: key,
             stream_iv: initial_iv,
-        }));
+        });
         demuxer.pes = pes;
         let decrypted = demuxer.finish_pes().unwrap().unwrap();
         assert!(is_adts(&decrypted.payload));
         assert_eq!(&decrypted.payload[256..], clear_tail.as_slice());
-        assert_eq!(demuxer.keys.unwrap().stream_iv, private_iv);
+        assert_eq!(
+            media_keys.lock().unwrap().as_ref().unwrap().stream_iv,
+            private_iv
+        );
+    }
+
+    #[test]
+    fn unmasks_m4_rtsp_encryption_key_and_iv() {
+        let key = [
+            0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc,
+            0xed, 0xfe, 0x0f,
+        ];
+        let masked = key
+            .iter()
+            .enumerate()
+            .map(|(index, byte)| format!("{:02X}", byte ^ MIPLAY_M4_ENCRYPTION_XOR_MASK[index]))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(parse_m4_encryption_bytes(&masked), Some(key));
+        assert_eq!(parse_m4_encryption_bytes("00 01"), None);
     }
 
     #[test]
