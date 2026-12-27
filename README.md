@@ -1,67 +1,42 @@
-# FusionPlay Android
+# FusionPlay Rust 库
 
-FusionPlay 是一个面向全平台的局域网音乐投放接收器，支持 MiPlay AirPlay DLNA
+纯 Rust 的小米妙播（MiPlay）与 AirPlay、DLNA 音频接收库仓库，包含库 crate、构建依赖与许可证文件。
 
-FusionPlay Android 最低支持 Android 5.0（API 21） 并对 Android TV 做了遥控器适配
-
-## 目录结构
+## 仓库结构
 
 ```text
-flutter/
-  lib/                  Flutter 界面与状态模型
-  android/app/          Android 宿主、Kotlin 后端和 Rust 构建任务
-  test/                 Flutter 与界面交互测试
 src/
-  AirPlayReceiver.Core/ AirPlay、DLNA、音频和 JNI 核心
-  FusionPlay.MiPlaySdk/ 小米妙播协议与媒体接收
-  FusionPlay.AndroidIfAddrs/ Android 5 网络接口适配
-vendor/shairplay/       带本地修复的上游 AirPlay 实现
-tools/                  图标、抓包和诊断辅助工具
+  AirPlayReceiver.Core/       AirPlay、DLNA、音频与主机侧核心（cdylib + rlib，含独立二进制目标）
+  FusionPlay.MiPlaySdk/       小米妙播协议、发现、控制与媒体接收 SDK（rlib）
+  FusionPlay.AndroidIfAddrs/  Android 5 兼容网络接口适配，SDK 与核心的路径依赖
+vendor/shairplay/             带本地修复的上游 AirPlay 实现，airplay-receiver-core 的路径依赖
 ```
 
-项目只有 `flutter/android/app` 一个 Android 应用模块；Rust 动态库由该模块的 `buildRustNative` 任务生成到 Gradle 构建目录，不会写入源码树。
+SDK 的能力边界、支持目标、身份存储与宿主接入说明见
+[src/FusionPlay.MiPlaySdk/README.md](src/FusionPlay.MiPlaySdk/README.md)。
 
-## 构建环境
+## 构建与测试
 
-- Windows 10/11 与 PowerShell 7。
-- Flutter 3.32.8、Dart 3.8.1。
-- Android SDK 36、Android NDK 28.2.13676358。
-- JDK 21。
-- Rust 工具链以 `src/AirPlayReceiver.Core/rust-toolchain.toml` 为准。
-- `cargo-ndk` 可执行文件位于 `CARGO_HOME/bin` 或 `PATH`。
-
-标准环境变量为 `FLUTTER_ROOT`、`ANDROID_HOME`（或 `ANDROID_SDK_ROOT`）、`JAVA_HOME` 与 `CARGO_HOME`。如使用集中工具目录，也可以设置 `FUSIONPLAY_TOOLS_ROOT`；构建脚本会将缓存放入该目录并自动处理包含非 ASCII 字符的工程路径。
-
-## 检查与测试
+需要支持 Rust 2024 edition 的工具链。`AirPlayReceiver.Core` 默认工具链与目标由
+`src/AirPlayReceiver.Core/rust-toolchain.toml` 与 `.cargo/config.toml` 指定。
 
 ```powershell
-Set-Location .\flutter
-flutter pub get --enforce-lockfile
-flutter analyze --no-pub
-flutter test --no-pub
-Set-Location ..
+cargo check --manifest-path .\src\FusionPlay.MiPlaySdk\Cargo.toml --all-targets --locked
+cargo test --manifest-path .\src\FusionPlay.MiPlaySdk\Cargo.toml --locked
+cargo clippy --manifest-path .\src\FusionPlay.MiPlaySdk\Cargo.toml --all-targets --locked
+
+Set-Location .\src\AirPlayReceiver.Core
+cargo check --locked
+cargo test --locked
+Set-Location ..\..
 ```
 
-Kotlin 单元测试可通过 Flutter Android 工程的 Gradle Wrapper 执行：
+宿主项目通过路径依赖引用 SDK：
 
-```powershell
-.\flutter\android\gradlew.bat `
-  -p .\flutter\android `
-  :app:testReleaseUnitTest `
-  --no-daemon
+```toml
+fusionplay-miplay-sdk = { path = "path/to/FusionPlay-Android/src/FusionPlay.MiPlaySdk" }
+airplay-receiver-core = { path = "path/to/FusionPlay-Android/src/AirPlayReceiver.Core" }
 ```
-
-Rust 模块可分别运行 `cargo test` 和 `cargo clippy`。Android 原生库需要通过完整 APK 构建验证对应 NDK 目标。
-
-## 构建通用 APK
-
-```powershell
-.\flutter\tool\build_universal.ps1
-```
-
-脚本读取根目录 `VERSION`，计算 Android `versionCode`，构建包含 32 位 ARM、64 位 ARM 与 x86_64 的单一 APK，并将 APK 与 Dart 混淆符号保存到 `artifacts/releases/`。该目录不进入版本控制。
-
-当前 Release 配置在没有私有签名配置时使用 Android 调试签名，公开发布商店版本前应替换为自己的安全签名流程，且不得提交密钥文件。
 
 ## 协议与商标说明
 

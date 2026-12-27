@@ -4,18 +4,13 @@ FusionPlay 原创源码以 GNU Affero General Public License v3.0（`AGPL-3.0-on
 
 依赖的精确版本以以下锁定文件和构建文件为准：
 
-- `flutter/pubspec.lock`
 - `src/AirPlayReceiver.Core/Cargo.lock`
 - `src/FusionPlay.MiPlaySdk/Cargo.lock`
-- `flutter/android/app/build.gradle.kts`
+- `src/AirPlayReceiver.Core/Cargo.toml`
+- `src/FusionPlay.MiPlaySdk/Cargo.toml`
+- `src/FusionPlay.AndroidIfAddrs/Cargo.toml`
 
-## Flutter 与 Dart
-
-Flutter SDK 及其框架组件主要采用 BSD 3-Clause License。`flutter_svg` 及其传递依赖分别采用其包内声明的 MIT、BSD 或其他兼容开源许可证。完整许可证文本可在 Flutter SDK和 Dart/Flutter 包缓存中的对应包目录查看。
-
-## Android 与 Kotlin
-
-AndroidX Core、Media、Media3、Kotlin Coroutines、Kotlin Serialization 和 Android desugar JDK libraries 主要采用 Apache License 2.0。JUnit 4 测试依赖采用 Eclipse Public License 1.0。
+`src/AirPlayReceiver.Core`、`src/FusionPlay.MiPlaySdk` 与 `src/FusionPlay.AndroidIfAddrs` 的原创源码以 `AGPL-3.0-only` 发布；`FusionPlay.AndroidIfAddrs` 是 FusionPlay 维护的 Android 5 兼容网络接口适配 crate，其依赖版本由 Cargo 锁定文件锁定。
 
 ## Rust 依赖
 

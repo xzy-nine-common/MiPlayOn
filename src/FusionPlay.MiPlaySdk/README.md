@@ -53,13 +53,9 @@ Windows 使用系统 DNS-SD API 与其他 mDNS 应用共享 UDP 5353。服务实
 身份复用同一个值。旧版 `miplay-idm-instance-id.txt` 会一次性迁移到新格式。
 
 SDK 在解析前记录收到的 UDP 数据包来源、长度和受限长度的十六进制内容，并分别
-记录查询匹配、响应目标、控制端口连接、鉴权阶段及媒体会话阶段。Windows 安装器会
-为侧车可执行文件创建仅限本地子网的 UDP 5353 和 TCP 8899 入站规则，覆盖域、
-专用和公用网络配置文件。
-
-仓库中的 `tools/probe_miplay_mdns.py` 与 `tools/analyze_miplay_mdns.py` 可用于采集和
-分析经过脱敏的 mDNS 广播，判断数据包究竟停在广播、手机查询、SDK 回复、
-TCP 8899 连接还是媒体建立阶段。真实设备抓包在公开前必须删除身份和网络信息。
+记录查询匹配、响应目标、控制端口连接、鉴权阶段及媒体会话阶段。宿主在网络策略
+限制入站流量时，需要放行仅限本地子网的 UDP 5353 与 TCP 8899。真实设备抓包在
+公开前必须删除身份和网络信息。
 
 Rust 宿主通过 `ReceiverConfig` 和 `MiPlayReceiver::start` 启动，通过
 `ReceiverController` 执行播放、暂停、上一曲、下一曲和进度跳转。
