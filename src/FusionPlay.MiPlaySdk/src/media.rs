@@ -1174,10 +1174,6 @@ fn run_rtsp_receiver(
                             stream_iv: iv,
                         });
                     }
-                    events(json!({
-                        "event": "media_encryption_ready",
-                        "protocol": "xiaomi_miplay",
-                    }));
                 }
                 if let Some(offset) = parameter_value(body, "wfd_timeoffset")
                     .and_then(|value| value.parse::<i64>().ok())
@@ -2168,30 +2164,9 @@ impl AacPlayer {
         if let Some(pts) = pes_pts_micros {
             self.next_media_pts_micros = Some(pts as f64);
         }
-        if !is_adts(adts) {
-            (self.events)(json!({
-                "event": "audio_pes_without_adts",
-                "protocol": "xiaomi_miplay",
-                "pes_payload_bytes": adts.len(),
-                "pes_payload_head_hex": hex::encode(&adts[..adts.len().min(64)]),
-                "buffered_adts_bytes": self.adts_framer.buffered_len(),
-            }));
-        }
         let frames = self.adts_framer.push(adts);
         let frames_in_pes = frames.len() as u32;
         for frame in frames {
-            if let Err(error) = validate_miplay_sample_rate(&frame) {
-                (self.events)(json!({
-                    "event": "audio_frame_rejected",
-                    "protocol": "xiaomi_miplay",
-                    "error": error.to_string(),
-                    "pes_payload_bytes": adts.len(),
-                    "pes_payload_head_hex": hex::encode(&adts[..adts.len().min(64)]),
-                    "frame_len": frame.len(),
-                    "frame_head_hex": hex::encode(&frame[..frame.len().min(32)]),
-                    "buffered_adts_bytes": self.adts_framer.buffered_len(),
-                }));
-            }
             let frame_pts = self.next_media_pts_micros;
             self.decode_adts_frame(&frame, frame_pts)?;
             if let Some(pts) = self.next_media_pts_micros.as_mut() {
