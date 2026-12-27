@@ -19,7 +19,6 @@ use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
-#[cfg(target_os = "android")]
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -955,6 +954,9 @@ fn run_rtsp_receiver(
     let mut latency_reporting_started = false;
     let timer_sync_running = Arc::new(AtomicBool::new(true));
     let _timer_sync_guard = SessionRunFlag(Arc::clone(&timer_sync_running));
+    let media_session_active = Arc::new(AtomicBool::new(true));
+    let _media_session_guard = SessionRunFlag(Arc::clone(&media_session_active));
+    let mut interleaved_rtp_tx: Option<mpsc::Sender<Result<Vec<u8>, String>>> = None;
     let timer_force_sync = Arc::new(AtomicBool::new(false));
     let mut timer_sync_started = false;
 
@@ -983,8 +985,19 @@ fn run_rtsp_receiver(
             }
             next_latency_report = now + MIPLAY_LATENCY_REPORT_INTERVAL;
         }
-        let Some(message) = read_rtsp_message(&mut control, &mut input)? else {
+        let Some(event) = read_rtsp_event(&mut control, &mut input)? else {
             continue;
+        };
+        let message = match event {
+            RtspOrInterleaved::Interleaved(packet) => {
+                if let Some(tx) = interleaved_rtp_tx.as_ref() {
+                    if tx.send(Ok(packet)).is_err() {
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+            RtspOrInterleaved::Message(message) => message,
         };
         let cseq = message.header("cseq").unwrap_or("0").to_owned();
         if message.is_response() {
@@ -1101,8 +1114,18 @@ fn run_rtsp_receiver(
                         let image_port = image.local_addr()?.port();
                         let multi_port = multi.local_addr()?.port();
                         spawn_image_drain(image);
-                        spawn_media_reader(
+                        let (rtp_tx, rtp_rx) = mpsc::channel::<Result<Vec<u8>, String>>();
+                        interleaved_rtp_tx = Some(rtp_tx.clone());
+                        spawn_rtp_socket_forwarder(
                             multi,
+                            rtp_tx,
+                            Arc::clone(&media_session_active),
+                            media_generation,
+                            Arc::clone(&current_media_generation),
+                        );
+                        spawn_media_reader(
+                            rtp_rx,
+                            Arc::clone(&media_session_active),
                             keys.clone(),
                             output_device.clone(),
                             playback_gate.paused_flag(),
@@ -1238,8 +1261,75 @@ fn spawn_image_drain(mut stream: TcpStream) {
         });
 }
 
+fn spawn_rtp_socket_forwarder(
+    mut stream: TcpStream,
+    tx: mpsc::Sender<Result<Vec<u8>, String>>,
+    media_session_active: Arc<AtomicBool>,
+    media_generation: u64,
+    current_media_generation: Arc<AtomicU64>,
+) {
+    let _ = thread::Builder::new()
+        .name("miplay-rtp-socket".to_owned())
+        .spawn(move || {
+            stream
+                .set_read_timeout(Some(StdDuration::from_millis(500)))
+                .ok();
+            loop {
+                if !media_session_active.load(Ordering::Acquire)
+                    || current_media_generation.load(Ordering::Acquire) != media_generation
+                {
+                    return;
+                }
+                let mut header = [0_u8; 4];
+                match read_exact_for_generation(
+                    &mut stream,
+                    &mut header,
+                    media_generation,
+                    &current_media_generation,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(error) => {
+                        let _ = tx.send(Err(format!("{error:#}")));
+                        return;
+                    }
+                }
+                if header[0] != b'$' {
+                    let _ = tx.send(Err(format!(
+                        "unexpected MiPlay data marker 0x{:02x}",
+                        header[0]
+                    )));
+                    return;
+                }
+                let length = u16::from_be_bytes([header[2], header[3]]) as usize;
+                if !(12..=65_535).contains(&length) {
+                    let _ = tx.send(Err(format!("invalid MiPlay RTP frame length {length}")));
+                    return;
+                }
+                let mut rtp = vec![0_u8; length];
+                match read_exact_for_generation(
+                    &mut stream,
+                    &mut rtp,
+                    media_generation,
+                    &current_media_generation,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => return,
+                    Err(error) => {
+                        let _ = tx.send(Err(format!("{error:#}")));
+                        return;
+                    }
+                }
+                if tx.send(Ok(rtp)).is_err() {
+                    return;
+                }
+            }
+        });
+}
+
 fn spawn_media_reader(
-    stream: TcpStream,
+    rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+    media_session_active: Arc<AtomicBool>,
     keys: Option<StreamKeys>,
     output_device: Option<String>,
     paused: Arc<AtomicBool>,
@@ -1255,7 +1345,8 @@ fn spawn_media_reader(
         .spawn(move || {
             let key_fingerprint = keys.as_ref().map(StreamKeys::fingerprint);
             if let Err(error) = run_media_reader(
-                stream,
+                rx,
+                media_session_active,
                 keys,
                 output_device,
                 paused,
@@ -1284,7 +1375,8 @@ fn spawn_media_reader(
 }
 
 fn run_media_reader(
-    mut stream: TcpStream,
+    rx: mpsc::Receiver<Result<Vec<u8>, String>>,
+    media_session_active: Arc<AtomicBool>,
     keys: Option<StreamKeys>,
     output_device: Option<String>,
     paused: Arc<AtomicBool>,
@@ -1295,9 +1387,6 @@ fn run_media_reader(
     current_media_generation: Arc<AtomicU64>,
     events: EventEmitter,
 ) -> Result<()> {
-    stream
-        .set_read_timeout(Some(StdDuration::from_millis(500)))
-        .ok();
     let mut player = AacPlayer::new(
         output_device.as_deref(),
         paused,
@@ -1309,42 +1398,24 @@ fn run_media_reader(
     let encrypted_media_expected = keys.is_some();
     let mut demuxer = TsDemuxer::new(keys);
     let mut first_packet = true;
-    // Reuse the largest allocation seen on this connection. MiPlay sends one
-    // RTP packet every few milliseconds, so allocating a fresh Vec for every
-    // packet creates avoidable allocator traffic on the audio reader thread.
-    let mut rtp = Vec::with_capacity(2_048);
     loop {
-        let mut header = [0_u8; 4];
-        if !read_exact_for_generation(
-            &mut stream,
-            &mut header,
-            media_generation,
-            &current_media_generation,
-        )? {
+        if !media_session_active.load(Ordering::Acquire)
+            || current_media_generation.load(Ordering::Acquire) != media_generation
+        {
             return Ok(());
         }
-        if header[0] != b'$' {
-            bail!("unexpected MiPlay data marker 0x{:02x}", header[0]);
-        }
-        let length = u16::from_be_bytes([header[2], header[3]]) as usize;
-        if !(12..=65_535).contains(&length) {
-            bail!("invalid MiPlay RTP frame length {length}");
-        }
-        rtp.resize(length, 0);
-        if !read_exact_for_generation(
-            &mut stream,
-            &mut rtp,
-            media_generation,
-            &current_media_generation,
-        )? {
-            return Ok(());
-        }
+        let packet = match rx.recv_timeout(StdDuration::from_millis(500)) {
+            Ok(Ok(packet)) => packet,
+            Ok(Err(message)) => bail!("{message}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        };
         let arrival = Instant::now();
-        let rtp_packet = parse_rtp_packet(&rtp).context("parse MiPlay RTP packet")?;
+        let rtp_packet = parse_rtp_packet(&packet).context("parse MiPlay RTP packet")?;
         latency_telemetry.observe_rtp(
             rtp_packet.sequence_number,
             rtp_packet.timestamp,
-            rtp.len(),
+            packet.len(),
             arrival,
         );
         for packet in rtp_packet.payload.chunks_exact(188) {
@@ -2963,10 +3034,34 @@ fn try_parse_rtsp_message(input: &mut Vec<u8>) -> Result<Option<RtspMessage>> {
     }))
 }
 
-fn read_rtsp_message(stream: &mut TcpStream, input: &mut Vec<u8>) -> Result<Option<RtspMessage>> {
+enum RtspOrInterleaved {
+    Message(RtspMessage),
+    Interleaved(Vec<u8>),
+}
+
+fn try_parse_rtsp_event(input: &mut Vec<u8>) -> Result<Option<RtspOrInterleaved>> {
+    if input.first() == Some(&b'$') {
+        if input.len() < 4 {
+            return Ok(None);
+        }
+        let length = u16::from_be_bytes([input[2], input[3]]) as usize;
+        if !(12..=65_535).contains(&length) {
+            bail!("invalid MiPlay interleaved RTP frame length {length}");
+        }
+        if input.len() < 4 + length {
+            return Ok(None);
+        }
+        let packet = input[4..4 + length].to_vec();
+        input.drain(..4 + length);
+        return Ok(Some(RtspOrInterleaved::Interleaved(packet)));
+    }
+    Ok(try_parse_rtsp_message(input)?.map(RtspOrInterleaved::Message))
+}
+
+fn read_rtsp_event(stream: &mut TcpStream, input: &mut Vec<u8>) -> Result<Option<RtspOrInterleaved>> {
     loop {
-        if let Some(message) = try_parse_rtsp_message(input)? {
-            return Ok(Some(message));
+        if let Some(event) = try_parse_rtsp_event(input)? {
+            return Ok(Some(event));
         }
 
         let mut chunk = [0_u8; 8192];
@@ -3053,12 +3148,27 @@ mod tests {
         parse_rtp_packet, parse_timer_server, pes_private_data_iv, pes_pts_micros,
         presentation_schedule_error_micros, rtp_payload, should_hard_drop_late_frames,
         smooth_clock_model, synchronized_buffer_frames, trimmed_clock_offset,
-        try_parse_rtsp_message, usable_presentation_schedule_error_micros,
+        try_parse_rtsp_event, try_parse_rtsp_message, usable_presentation_schedule_error_micros,
         validate_miplay_sample_rate, video_latency_request,
     };
     use aes::Aes128;
     use aes::cipher::{BlockModeEncrypt, KeyIvInit, block_padding::NoPadding};
     use std::time::{Duration as StdDuration, Instant};
+
+    #[test]
+    fn interleaved_rtp_frame_is_parsed_from_control_stream() {
+        let mut input = vec![b'$', 0, 0, 12];
+        input.extend_from_slice(&[0x80, 33, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let event = try_parse_rtsp_event(&mut input).unwrap().expect("应解析出交错帧");
+        match event {
+            super::RtspOrInterleaved::Interleaved(packet) => {
+                assert_eq!(packet.len(), 12);
+                assert_eq!(packet[0], 0x80);
+            }
+            _ => panic!("应识别为交错 RTP 帧"),
+        }
+        assert!(input.is_empty());
+    }
 
     #[test]
     fn validates_stream_key_lengths() {
