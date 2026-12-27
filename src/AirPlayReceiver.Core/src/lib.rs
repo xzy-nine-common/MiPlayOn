@@ -12,3 +12,4 @@ mod video;
 mod android_jni;
 
 pub use host::{Settings, desktop_main, parse_settings_from, run_receiver};
+pub use events::{CoreEvent, EventSink};
