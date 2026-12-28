@@ -1118,12 +1118,15 @@ fn run_rtsp_receiver(
                         spawn_image_drain(image);
                         let (rtp_tx, rtp_rx) = mpsc::channel::<Result<Vec<u8>, String>>();
                         interleaved_rtp_tx = Some(rtp_tx.clone());
+                        let multi_delivered = Arc::new(AtomicBool::new(false));
                         spawn_rtp_socket_forwarder(
                             multi,
                             rtp_tx,
                             Arc::clone(&media_session_active),
                             media_generation,
                             Arc::clone(&current_media_generation),
+                            multi_delivered,
+                            Arc::clone(&events),
                         );
                         spawn_media_reader(
                             rtp_rx,
@@ -1283,6 +1286,8 @@ fn spawn_rtp_socket_forwarder(
     media_session_active: Arc<AtomicBool>,
     media_generation: u64,
     current_media_generation: Arc<AtomicU64>,
+    delivered: Arc<AtomicBool>,
+    events: EventEmitter,
 ) {
     let _ = thread::Builder::new()
         .name("miplay-rtp-socket".to_owned())
@@ -1290,6 +1295,23 @@ fn spawn_rtp_socket_forwarder(
             stream
                 .set_read_timeout(Some(StdDuration::from_millis(500)))
                 .ok();
+            let report = |message: String| {
+                if delivered.load(Ordering::Acquire) {
+                    let _ = tx.send(Err(message));
+                } else {
+                    // The sender ignored MultiPort and keeps RTP on the RTSP
+                    // control connection. An unused auxiliary socket closing
+                    // must not tear down a healthy interleaved stream.
+                    events(json!({
+                        "event": "media_auxiliary_channel_closed",
+                        "protocol": "xiaomi_miplay",
+                        "outcome": "unused",
+                        "channel": "audio",
+                        "media_generation": media_generation,
+                        "message": message,
+                    }));
+                }
+            };
             loop {
                 if !media_session_active.load(Ordering::Acquire)
                     || current_media_generation.load(Ordering::Acquire) != media_generation
@@ -1306,20 +1328,17 @@ fn spawn_rtp_socket_forwarder(
                     Ok(true) => {}
                     Ok(false) => return,
                     Err(error) => {
-                        let _ = tx.send(Err(format!("{error:#}")));
+                        report(format!("{error:#}"));
                         return;
                     }
                 }
                 if header[0] != b'$' {
-                    let _ = tx.send(Err(format!(
-                        "unexpected MiPlay data marker 0x{:02x}",
-                        header[0]
-                    )));
+                    report(format!("unexpected MiPlay data marker 0x{:02x}", header[0]));
                     return;
                 }
                 let length = u16::from_be_bytes([header[2], header[3]]) as usize;
                 if !(12..=65_535).contains(&length) {
-                    let _ = tx.send(Err(format!("invalid MiPlay RTP frame length {length}")));
+                    report(format!("invalid MiPlay RTP frame length {length}"));
                     return;
                 }
                 let mut rtp = vec![0_u8; length];
@@ -1332,13 +1351,14 @@ fn spawn_rtp_socket_forwarder(
                     Ok(true) => {}
                     Ok(false) => return,
                     Err(error) => {
-                        let _ = tx.send(Err(format!("{error:#}")));
+                        report(format!("{error:#}"));
                         return;
                     }
                 }
                 if tx.send(Ok(rtp)).is_err() {
                     return;
                 }
+                delivered.store(true, Ordering::Release);
             }
         });
 }
