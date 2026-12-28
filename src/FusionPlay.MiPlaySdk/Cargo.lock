@@ -494,6 +494,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "if-addrs",
+ "log",
  "md-5",
  "oboe",
  "p256",

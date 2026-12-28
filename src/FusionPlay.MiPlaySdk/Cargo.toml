@@ -19,6 +19,7 @@ hex = "0.4"
 hmac = "0.12"
 hkdf = "0.12"
 if-addrs = { path = "../FusionPlay.AndroidIfAddrs" }
+log = "0.4"
 md-5 = "0.10"
 rand = "0.8"
 p256 = { version = "0.13", features = ["ecdh"] }

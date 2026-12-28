@@ -18,7 +18,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -216,6 +216,7 @@ struct MiPlayPresentationClock {
     clock_offset_at_base_micros: AtomicI64,
     clock_rate_ppb: AtomicI64,
     server_clock_valid: AtomicBool,
+    server_clock_fit_rounds: AtomicUsize,
     presentation_offset_micros: AtomicI64,
     presentation_offset_valid: AtomicBool,
 }
@@ -584,6 +585,7 @@ impl MiPlayPresentationClock {
             clock_offset_at_base_micros: AtomicI64::new(0),
             clock_rate_ppb: AtomicI64::new(0),
             server_clock_valid: AtomicBool::new(false),
+            server_clock_fit_rounds: AtomicUsize::new(0),
             presentation_offset_micros: AtomicI64::new(0),
             presentation_offset_valid: AtomicBool::new(false),
         }
@@ -665,6 +667,7 @@ impl MiPlayPresentationClock {
         self.clock_rate_ppb
             .store(applied_rate_ppb, Ordering::Relaxed);
         self.clock_model_revision.fetch_add(1, Ordering::Release);
+        self.server_clock_fit_rounds.fetch_add(1, Ordering::AcqRel);
         self.server_clock_valid.store(true, Ordering::Release);
 
         AppliedClockModel {
@@ -685,6 +688,11 @@ impl MiPlayPresentationClock {
     fn synchronization_ready(&self) -> bool {
         self.server_clock_valid.load(Ordering::Acquire)
             && self.presentation_offset_valid.load(Ordering::Acquire)
+    }
+
+    fn sender_clock_playback_ready(&self) -> bool {
+        self.synchronization_ready()
+            && self.server_clock_fit_rounds.load(Ordering::Acquire) >= MIPLAY_CLOCK_MIN_FIT_ROUNDS
     }
 }
 
@@ -2073,6 +2081,7 @@ const MIPLAY_ANDROID_PLAYBACK_RATE: f64 = 1.0;
 const MIPLAY_PTS_DISCONTINUITY_MICROS: f64 = 100_000.0;
 const MIPLAY_INITIAL_LATE_DROP_MICROS: f64 = 2_000.0;
 const MIPLAY_RUNNING_LATE_DROP_MICROS: f64 = 25_000.0;
+const MIPLAY_MAX_RUNNING_DROP_FRAMES: usize = 480;
 const MIPLAY_TIMER_PACKET_BYTES: usize = 40;
 const MIPLAY_CLOCK_SYNC_SAMPLES: usize = 10;
 const MIPLAY_CLOCK_FILTER_SAMPLES: usize = 10;
@@ -2455,6 +2464,15 @@ fn open_native_audio_output(
         "channels": config.channels,
         "sample_format": supported.sample_format().to_string(),
     }));
+    log::warn!(
+        "MiPlayOn JVM_OUTPUT_READY device_name={} device_id={} requested_device={:?} sample_rate={} channels={} sample_format={}",
+        device_name,
+        device_id,
+        requested_device,
+        config.sample_rate,
+        config.channels,
+        supported.sample_format()
+    );
     let queue = Arc::new(Mutex::new(PcmQueue::new()));
     let stream = match supported.sample_format() {
         cpal::SampleFormat::F32 => build_output::<f32>(
@@ -2575,7 +2593,7 @@ impl AudioOutputCallback for AndroidMiPlayAudioCallback {
         let synchronized_frames = synchronized_buffer_frames(self.endpoint_latency_millis);
         let mut leading_silence_frames = 0_usize;
         let mut synchronization_mode = "buffer_window";
-        let playback_rate = if self.presentation_clock.synchronization_ready()
+        let playback_rate = if self.presentation_clock.sender_clock_playback_ready()
             && let Some(front_pts) = queue.front_pts_micros()
             && let Some(server_now) = self.presentation_clock.synchronized_server_now_micros()
             && let Some(mut schedule_error) = usable_presentation_schedule_error_micros(
@@ -2863,10 +2881,15 @@ where
     let mut endpoint_latency_initialized = false;
     let mut latency_refresh_countdown = 0_u32;
     let mut timed_playback_started = false;
+    let mut callback_count = 0_u64;
+    let mut nonzero_callback_count = 0_u64;
+    let mut nonzero_frame_total = 0_u64;
+    let mut output_peak = 0.0_f32;
     device.build_output_stream(
         config,
         move |output: &mut [T], info| {
             let callback_frames = output.len() / channels.max(1);
+            callback_count += 1;
             if !endpoint_latency_initialized || latency_refresh_countdown == 0 {
                 let measured_latency =
                     output_latency_millis(info, output_sample_rate, callback_frames);
@@ -2892,6 +2915,15 @@ where
             }
             if paused.load(Ordering::Acquire) {
                 timed_playback_started = false;
+                if callback_count <= 3 || callback_count % 50 == 0 {
+                    log::warn!(
+                        "MiPlayOn JVM_OUTPUT callback={} paused=1 frames={} channels={} rate={} buffered=0",
+                        callback_count,
+                        callback_frames,
+                        channels,
+                        output_sample_rate
+                    );
+                }
                 if let Ok(mut queue) = queue.try_lock() {
                     queue.clear();
                 }
@@ -2902,6 +2934,15 @@ where
                 return;
             }
             let Ok(mut queue) = queue.try_lock() else {
+                if callback_count <= 3 || callback_count % 50 == 0 {
+                    log::warn!(
+                        "MiPlayOn JVM_OUTPUT callback={} queue_lock=busy frames={} channels={} rate={}",
+                        callback_count,
+                        callback_frames,
+                        channels,
+                        output_sample_rate
+                    );
+                }
                 for sample in output {
                     *sample = T::from_sample(0.0);
                 }
@@ -2911,7 +2952,9 @@ where
             let synchronized_frames = synchronized_buffer_frames(endpoint_latency_millis);
             let mut leading_silence_frames = 0_usize;
             let mut synchronization_mode = "buffer_window";
-            let playback_rate = if presentation_clock.synchronization_ready()
+            let buffered_before = queue.buffered_frames();
+            let playback_rate = if presentation_clock.sender_clock_playback_ready()
+                && buffered_before >= synchronized_frames
                 && let Some(front_pts) = queue.front_pts_micros()
                 && let Some(server_now) = presentation_clock.synchronized_server_now_micros()
                 && let Some(mut schedule_error) = usable_presentation_schedule_error_micros(
@@ -2922,15 +2965,25 @@ where
                     server_now,
                     endpoint_latency_millis,
                 ) {
-                synchronization_mode = "sender_clock";
-                if should_hard_drop_late_frames(timed_playback_started, schedule_error, true) {
+                if timed_playback_started
+                    && should_hard_drop_late_frames(timed_playback_started, schedule_error, true)
+                {
                     let late_frames = ((-schedule_error) * MIPLAY_SOURCE_SAMPLE_RATE as f64
                         / 1_000_000.0)
                         .floor() as usize;
-                    let dropped = queue.drop_frames(late_frames);
+                    let capped = late_frames.min(MIPLAY_MAX_RUNNING_DROP_FRAMES);
+                    let dropped = queue.drop_frames(capped);
                     schedule_error +=
                         dropped as f64 * 1_000_000.0 / MIPLAY_SOURCE_SAMPLE_RATE as f64;
+                    log::warn!(
+                        "MiPlayOn JVM_OUTPUT hard_drop callback={} late_us={:.1} drop_frames={} buffered_before={} mode=sender_clock",
+                        callback_count,
+                        schedule_error,
+                        dropped,
+                        buffered_before
+                    );
                 }
+                synchronization_mode = "sender_clock";
                 if schedule_error > 0.0 {
                     leading_silence_frames = (schedule_error * f64::from(output_sample_rate)
                         / 1_000_000.0)
@@ -2938,6 +2991,17 @@ where
                     if leading_silence_frames >= callback_frames {
                         for sample in output {
                             *sample = T::from_sample(0.0);
+                        }
+                        if callback_count <= 3 || callback_count % 50 == 0 {
+                            log::warn!(
+                                "MiPlayOn JVM_OUTPUT callback={} leading_silence=all frames={} buffered={} mode={} endpoint_latency_ms={:.3} schedule_error_us={:.1}",
+                                callback_count,
+                                callback_frames,
+                                buffered_before,
+                                synchronization_mode,
+                                endpoint_latency_millis,
+                                schedule_error
+                            );
                         }
                         return;
                     }
@@ -2949,6 +3013,17 @@ where
                 if !queue.ready_to_play(synchronized_frames) {
                     for sample in output {
                         *sample = T::from_sample(0.0);
+                    }
+                    if callback_count <= 3 || callback_count % 50 == 0 {
+                        log::warn!(
+                            "MiPlayOn JVM_OUTPUT callback={} waiting_sync frames={} buffered={} target={} mode={} endpoint_latency_ms={:.3}",
+                            callback_count,
+                            callback_frames,
+                            buffered_before,
+                            synchronized_frames,
+                            synchronization_mode,
+                            endpoint_latency_millis
+                        );
                     }
                     return;
                 }
@@ -2969,6 +3044,7 @@ where
                 }));
             }
             let mut callback_peak = 0.0_f32;
+            let mut nonzero_frames = 0_usize;
             let gain = volume_percent.load(Ordering::Acquire).min(100) as f32 / 100.0;
             for (frame_index, frame) in output.chunks_mut(channels.max(1)).enumerate() {
                 if frame_index < leading_silence_frames {
@@ -2981,6 +3057,9 @@ where
                 let left = left * gain;
                 let right = right * gain;
                 callback_peak = callback_peak.max(left.abs()).max(right.abs());
+                if left.abs() > 0.0 || right.abs() > 0.0 {
+                    nonzero_frames += 1;
+                }
                 for (index, sample) in frame.iter_mut().enumerate() {
                     let value = match index {
                         0 if channels == 1 => (left + right) * 0.5,
@@ -2992,6 +3071,31 @@ where
                 }
             }
             latency_telemetry.update_buffered_frames(queue.buffered_frames());
+            if callback_peak > 0.0 {
+                nonzero_callback_count += 1;
+                output_peak = output_peak.max(callback_peak);
+            }
+            nonzero_frame_total += nonzero_frames as u64;
+            if callback_count <= 3 || callback_count % 50 == 0 || nonzero_callback_count == 1 {
+                log::warn!(
+                    "MiPlayOn JVM_OUTPUT callback={} frames={} channels={} rate={} buffered_before={} buffered_after={} leading_silence={} playback_rate={:.6} mode={} gain={:.3} peak={:.6} peak_max={:.6} nonzero={} endpoint_latency_ms={:.3} front_pts_us={:?}",
+                    callback_count,
+                    callback_frames,
+                    channels,
+                    output_sample_rate,
+                    buffered_before,
+                    queue.buffered_frames(),
+                    leading_silence_frames,
+                    playback_rate,
+                    synchronization_mode,
+                    gain,
+                    callback_peak,
+                    output_peak,
+                    format!("{}/{}", nonzero_frames, nonzero_frame_total),
+                    endpoint_latency_millis,
+                    queue.front_pts_micros()
+                );
+            }
             if callback_peak > 0.000_01 && !signal_started_for_audio.swap(true, Ordering::AcqRel) {
                 callback_events(json!({
                     "event": "audio_output_signal_started",
